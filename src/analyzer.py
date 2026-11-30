@@ -4790,7 +4790,13 @@ class GeminiAnalyzer:
         apply_placeholder_fill(result, missing_fields)
 
     def _extract_analysis_json_object(self, response_text: str) -> Tuple[str, Dict[str, Any]]:
-        """Extract the single allowed JSON object from an LLM response."""
+        """Extract the single allowed JSON object from an LLM response.
+
+        Fenced JSON is the normal shape, and models regularly wrap it in prose
+        (a heading line before the fence, a closing remark after it). Such
+        surrounding text is not ambiguity: the response is ambiguous only when
+        it carries two or more JSON objects.
+        """
 
         text = response_text or ""
         stripped = text.strip()
@@ -4801,25 +4807,42 @@ class GeminiAnalyzer:
             r"```[ \t]*(?P<lang>[A-Za-z0-9_-]*)[ \t]*\n?(?P<body>.*?)```",
             flags=re.DOTALL,
         )
-        fenced_matches = list(fence_pattern.finditer(text))
-        if len(fenced_matches) > 1:
-            raise ValueError("ambiguous_json")
-        if len(fenced_matches) == 1:
-            match = fenced_matches[0]
-            outside = (text[:match.start()] + text[match.end():]).strip()
-            if outside:
-                raise ValueError("ambiguous_json")
+        # 逐个 fence 判断「里面是不是一个能解析的 JSON 对象」，而不是数 fence 个数：
+        # 模型常把标题写成一行（`北京文化（000802.SZ）`）再开 fence，也常在末尾补一句
+        # 「以上为分析」。块外的这类文字**不是**歧义，判据只认「出现了几个 JSON 对象」。
+        fenced_candidates: list[Tuple[Any, str, Dict[str, Any]]] = []
+        for match in fence_pattern.finditer(text):
             fence_lang = (match.group("lang") or "").strip().lower()
             if fence_lang not in {"", "json"}:
+                continue
+            body = (match.group("body") or "").strip()
+            if not body:
+                continue
+            try:
+                data = self._load_analysis_json_candidate(body)
+            except (json.JSONDecodeError, Exception):
+                continue
+            fenced_candidates.append((match, body, data))
+        if len(fenced_candidates) > 1:
+            raise ValueError("ambiguous_json")
+        if fenced_candidates:
+            match, json_str, data = fenced_candidates[0]
+            outside = (text[:match.start()] + text[match.end():]).strip()
+            if outside and self._contains_embedded_json_object(outside):
+                # 块外还藏着第二个 JSON 对象 ⇒ 仍然分不清该用哪一份
                 raise ValueError("ambiguous_json")
-            json_str = match.group("body").strip()
-            data = self._load_analysis_json_candidate(json_str)
             return json_str, data
         if "```" in text:
             raise ValueError("ambiguous_json")
 
         # No fence: if stripped text starts with {, try direct parse + repair
         if stripped.startswith("{"):
+            # 拼接写在一起的两个对象（`{...} {...}`）同样属于「两个及以上 JSON 对象」，
+            # 必须在 repair 之前判掉：`repair_json` 会把它们缝成一个能解析的对象，
+            # 到那时再判就晚了（既有用例 `..._rejects_ambiguous_json_before_repair`
+            # 一直在红，就是这条路径漏掉了）。
+            if self._count_json_objects(stripped) > 1:
+                raise ValueError("ambiguous_json")
             try:
                 data = json.loads(stripped)
                 return stripped, data
@@ -4912,6 +4935,25 @@ class GeminiAnalyzer:
         if not isinstance(data, dict):
             raise TypeError("json_root_not_object")
         return data
+
+    @staticmethod
+    def _count_json_objects(text: str) -> int:
+        """Count decodable top-level JSON objects in *text* (tolerates prose between them)."""
+        decoder = json.JSONDecoder()
+        count = 0
+        index = 0
+        while index < len(text):
+            if text[index] != "{":
+                index += 1
+                continue
+            try:
+                _obj, end = decoder.raw_decode(text[index:])
+            except json.JSONDecodeError:
+                index += 1
+                continue
+            count += 1
+            index += end
+        return count
 
     @staticmethod
     def _contains_embedded_json_object(text: str) -> bool:

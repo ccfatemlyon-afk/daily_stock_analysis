@@ -298,17 +298,20 @@ class TestAnalyzerSchemaFallback(unittest.TestCase):
 
         self.assertEqual(getattr(context.exception, "details", {}).get("reason"), "ambiguous_json")
 
-    def test_validate_json_response_rejects_generic_fence_with_outside_text(self) -> None:
+    def test_validate_json_response_accepts_generic_fence_with_outside_text(self) -> None:
+        """块外只有说明文字（`Here is the JSON:`）不算歧义 —— 判据是 JSON 对象个数。
+
+        2026-11-30：模型在 fence 前写一行股票名，旧实现因此把 5 只票判成
+        `ambiguous_json`（`invalid_json at validation` → 重试同样无效 → 缺块 → exit 1）。
+        标题/说明属于常态包裹，只有「两个及以上 JSON 对象」才叫歧义。
+        """
         analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
         analyzer._config_override = SimpleNamespace(generation_backend="litellm")
 
-        with self.assertRaises(Exception) as context:
-            analyzer._validate_json_response("""Here is the JSON:
+        analyzer._validate_json_response("""Here is the JSON:
 ```
 {"sentiment_score": 70, "trend_prediction": "看多"}
 ```""")
-
-        self.assertEqual(getattr(context.exception, "details", {}).get("reason"), "ambiguous_json")
 
     def test_validate_json_response_rejects_multiple_json_fences(self) -> None:
         analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
