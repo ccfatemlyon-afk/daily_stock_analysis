@@ -179,7 +179,7 @@ def parse_prompt_cache_diagnostics_level(value: Optional[str]) -> str:
 
 
 AGENT_MAX_STEPS_DEFAULT = 10
-FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT = 8.0
+FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT = 20.0
 NEWS_STRATEGY_WINDOWS: Dict[str, int] = {
     "ultra_short": 1,
     "short": 3,
@@ -1232,8 +1232,8 @@ class Config:
     enable_fundamental_pipeline: bool = True
     # 基本面阶段总预算（秒）
     fundamental_stage_timeout_seconds: float = FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT
-    # 单能力源调用超时（秒）
-    fundamental_fetch_timeout_seconds: float = 8.0
+    # 单能力源调用超时（秒）；估值与基本面 bundle 各自独立使用这份上限
+    fundamental_fetch_timeout_seconds: float = 20.0
     # 单能力失败重试次数（已包含首次）
     fundamental_retry_max: int = 1
     # 基本面上下文短 TTL（秒）
@@ -2232,7 +2232,7 @@ class Config:
             ),
             fundamental_fetch_timeout_seconds=parse_env_float(
                 os.getenv('FUNDAMENTAL_FETCH_TIMEOUT_SECONDS'),
-                8.0,
+                20.0,
                 field_name='FUNDAMENTAL_FETCH_TIMEOUT_SECONDS',
                 minimum=0.0,
             ),

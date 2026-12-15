@@ -14,7 +14,7 @@ import os
 import re
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -40,6 +40,35 @@ THS_CACHE_MAX_AGE_SEC = 3 * 24 * 3600
 CAPITAL_FLOW_EM_BUDGET_SEC = 2.0
 #: 东财板块排行候选的硬预算（它只影响 `sector_rankings`，不参与买入判定）。
 CAPITAL_FLOW_EM_SECTOR_BUDGET_SEC = 1.0
+#: 基本面 bundle 各段候选接口的硬预算（秒）。外层 `_run_with_retry` 超时会丢弃整份
+#: 返回值，所以内部必须按段切时间：已拿到的 financial_report 要能作为 partial 返回。
+FUNDAMENTAL_BUNDLE_DEFAULT_BUDGET_SEC = 19.0
+FUNDAMENTAL_BUNDLE_FIN_BUDGET_SEC = 12.0
+FUNDAMENTAL_BUNDLE_FORECAST_BUDGET_SEC = 7.0
+FUNDAMENTAL_BUNDLE_QUICK_BUDGET_SEC = 1.0
+FUNDAMENTAL_BUNDLE_DIVIDEND_BUDGET_SEC = 1.5
+FUNDAMENTAL_BUNDLE_INSTITUTION_BUDGET_SEC = 1.0
+FUNDAMENTAL_BUNDLE_TOP10_BUDGET_SEC = 1.0
+
+_REPORT_PERIOD_RE = re.compile(r"^\d{8}$")
+
+_FINANCIAL_FIELD_ALIASES: Dict[str, List[str]] = {
+    "revenue": ["营业总收入", "营业收入", "主营业务收入", "营收"],
+    "net_profit_parent": ["归母净利润", "归属于母公司股东的净利润", "母公司股东净利润", "净利润"],
+    "operating_cash_flow": ["经营活动产生的现金流量净额", "经营现金流量净额", "经营现金流", "经营活动现金流"],
+    "roe": ["净资产收益率(ROE)", "净资产收益率", "ROE", "净资产收益"],
+    "gross_margin": ["销售毛利率", "毛利率"],
+    "revenue_yoy": [
+        "营业总收入增长率", "营业总收入同比增长率", "营业总收入同比增长",
+        "营业收入同比增长率", "营业收入同比增长", "营业收入同比",
+        "主营业务收入增长率", "营收同比", "收入同比",
+    ],
+    "net_profit_yoy": [
+        "归属母公司净利润增长率", "归母净利润同比增长率", "归母净利润同比增长",
+        "净利润同比增长率", "净利润同比增长", "归母净利润同比",
+        "净利润同比", "净利同比",
+    ],
+}
 
 
 def _ths_cache_path() -> Path:
@@ -159,6 +188,40 @@ def _normalize_code(raw: Any) -> str:
         s = s.split(".", 1)[0]
     s = re.sub(r"^(SH|SZ|BJ)", "", s)
     return s
+
+
+def _is_blank_financial_value(value: Any) -> bool:
+    if value is None:
+        return True
+    try:
+        if bool(pd.isna(value)):
+            return True
+    except (TypeError, ValueError):
+        pass
+    return _safe_str(value).lower() in ("", "-", "nan", "none", "null", "n/a", "na")
+
+
+def _latest_report_period(as_of: Optional[date] = None) -> str:
+    """最近一个已结束的报告期（YYYYMMDD），用于业绩预告/快报等按日期查询的接口。"""
+    today = as_of or datetime.now().date()
+    for month, day in ((9, 30), (6, 30), (3, 31)):
+        period = date(today.year, month, day)
+        if today >= period:
+            return period.strftime("%Y%m%d")
+    return f"{today.year - 1}1231"
+
+
+def _market_symbol(stock_code: str) -> Optional[str]:
+    code = _normalize_code(stock_code)
+    if len(code) != 6:
+        return None
+    if code[0] in ("6", "9"):
+        return f"sh{code}"
+    if code[0] in ("0", "2", "3"):
+        return f"sz{code}"
+    if code[0] in ("4", "8"):
+        return f"bj{code}"
+    return None
 
 
 def _pick_by_keywords(row: pd.Series, keywords: List[str]) -> Optional[Any]:
@@ -307,6 +370,67 @@ def _build_dividend_payload(
     }
 
 
+def _pick_financial_value(row: pd.Series, aliases: List[str], *, is_growth: bool = False) -> Optional[Any]:
+    """Take a financial value from a row whose columns are metrics or indicator labels."""
+    columns = [(col, str(col).strip()) for col in row.index]
+    for alias in aliases:
+        for col, name in columns:
+            if name == alias:
+                value = row.get(col)
+                if not _is_blank_financial_value(value):
+                    return value
+    block_words = ("增长率", "同比增长", "同比", "环比", "每股", "摊薄", "平均", "扣非") if not is_growth else ("每股",)
+    for alias in aliases:
+        for col, name in columns:
+            if alias in name and not any(word in name for word in block_words):
+                value = row.get(col)
+                if not _is_blank_financial_value(value):
+                    return value
+    return None
+
+
+def _parse_financial_metrics(df: pd.DataFrame, stock_code: str) -> Optional[Dict[str, Any]]:
+    """Parse both row-oriented reports and stock_financial_abstract's indicator x period table."""
+    if df is None or df.empty:
+        return None
+
+    indicator_col = next(
+        (c for c in df.columns if str(c).strip() in ("指标", "项目", "科目")),
+        None,
+    )
+    period_cols = [c for c in df.columns if _REPORT_PERIOD_RE.match(str(c).strip())]
+    report_date: Optional[str] = None
+    if indicator_col is not None and period_cols:
+        value_col = None
+        for col in sorted(period_cols, key=lambda c: str(c).strip(), reverse=True):
+            if any(not _is_blank_financial_value(v) for v in df[col].tolist()):
+                value_col = col
+                break
+        if value_col is None:
+            return None
+        labels: Dict[str, Any] = {}
+        for _, record in df.iterrows():
+            label = _safe_str(record.get(indicator_col))
+            value = record.get(value_col)
+            if label and label not in labels and not _is_blank_financial_value(value):
+                labels[label] = value
+        row = pd.Series(labels, dtype=object)
+        raw_date = str(value_col).strip()
+        report_date = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}"
+    else:
+        row = _extract_latest_row(df, stock_code)
+        if row is None:
+            return None
+        report_date = _normalize_report_date(_pick_by_keywords(row, _DIVIDEND_KEYWORD_MAP["report_date"]))
+
+    metrics: Dict[str, Any] = {"report_date": report_date}
+    for field, aliases in _FINANCIAL_FIELD_ALIASES.items():
+        metrics[field] = _safe_float(
+            _pick_financial_value(row, aliases, is_growth=field.endswith("_yoy"))
+        )
+    return metrics
+
+
 def _extract_latest_row(df: pd.DataFrame, stock_code: str) -> Optional[pd.Series]:
     """
     Select the most relevant row for the given stock.
@@ -353,7 +477,10 @@ class AkshareFundamentalAdapter:
         except Exception as exc:
             return None, None, [f"import_akshare:{type(exc).__name__}"]
 
-        deadline = (time.monotonic() + float(budget_seconds)) if budget_seconds else None
+        deadline = (
+            time.monotonic() + max(0.0, float(budget_seconds))
+            if budget_seconds is not None else None
+        )
 
         for func_name, kwargs in candidates:
             fn = getattr(ak, func_name, None)
@@ -391,9 +518,16 @@ class AkshareFundamentalAdapter:
                 return df, func_name, errors
         return None, None, errors
 
-    def get_fundamental_bundle(self, stock_code: str) -> Dict[str, Any]:
+    def get_fundamental_bundle(
+        self,
+        stock_code: str,
+        budget_seconds: Optional[float] = None,
+    ) -> Dict[str, Any]:
         """
         Return normalized fundamental blocks from AkShare with partial tolerance.
+
+        Every section has a hard budget inside the caller's bundle budget, so a
+        slow optional endpoint cannot discard the financial report already read.
         """
         result: Dict[str, Any] = {
             "status": "not_supported",
@@ -403,65 +537,76 @@ class AkshareFundamentalAdapter:
             "source_chain": [],
             "errors": [],
         }
+        budget = (
+            FUNDAMENTAL_BUNDLE_DEFAULT_BUDGET_SEC
+            if budget_seconds is None else max(0.0, float(budget_seconds))
+        )
+        deadline = time.monotonic() + budget
+        if budget <= 0:
+            result["errors"].append("fundamental_bundle:budget_exhausted")
+            return result
+        budget_marked = False
+
+        def _section(candidates: List[Tuple[str, Dict[str, Any]]], cap: float
+                     ) -> Tuple[Optional[pd.DataFrame], Optional[str], List[str]]:
+            nonlocal budget_marked
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if not budget_marked:
+                    result["errors"].append("fundamental_bundle:budget_exhausted")
+                    budget_marked = True
+                return None, None, []
+            return self._call_df_candidates(candidates, budget_seconds=min(cap, remaining))
+
+        report_period = _latest_report_period()
 
         # Financial indicators
-        fin_df, fin_source, fin_errors = self._call_df_candidates([
+        fin_df, fin_source, fin_errors = _section([
             ("stock_financial_abstract", {"symbol": stock_code}),
             ("stock_financial_analysis_indicator", {"symbol": stock_code}),
-            ("stock_financial_analysis_indicator", {}),
-        ])
+        ], FUNDAMENTAL_BUNDLE_FIN_BUDGET_SEC)
         result["errors"].extend(fin_errors)
         if fin_df is not None:
-            row = _extract_latest_row(fin_df, stock_code)
-            if row is not None:
-                revenue_yoy = _safe_float(_pick_by_keywords(row, ["营业收入同比", "营收同比", "收入同比", "同比增长"]))
-                profit_yoy = _safe_float(_pick_by_keywords(row, ["净利润同比", "净利同比", "归母净利润同比"]))
-                roe = _safe_float(_pick_by_keywords(row, ["净资产收益率", "ROE", "净资产收益"]))
-                gross_margin = _safe_float(_pick_by_keywords(row, ["毛利率"]))
-                report_date = _normalize_report_date(_pick_by_keywords(row, _DIVIDEND_KEYWORD_MAP["report_date"]))
-                revenue = _safe_float(_pick_by_keywords(row, ["营业总收入", "营业收入", "营收"]))
-                net_profit_parent = _safe_float(_pick_by_keywords(row, ["归母净利润", "母公司股东净利润", "净利润"]))
-                operating_cash_flow = _safe_float(
-                    _pick_by_keywords(row, ["经营活动产生的现金流量净额", "经营现金流", "经营活动现金流"])
-                )
-                result["growth"] = {
-                    "revenue_yoy": revenue_yoy,
-                    "net_profit_yoy": profit_yoy,
-                    "roe": roe,
-                    "gross_margin": gross_margin,
+            metrics = _parse_financial_metrics(fin_df, stock_code)
+            if metrics:
+                growth_payload = {
+                    "revenue_yoy": metrics.get("revenue_yoy"),
+                    "net_profit_yoy": metrics.get("net_profit_yoy"),
+                    "roe": metrics.get("roe"),
+                    "gross_margin": metrics.get("gross_margin"),
                 }
                 financial_report_payload = {
-                    "report_date": report_date,
-                    "revenue": revenue,
-                    "net_profit_parent": net_profit_parent,
-                    "operating_cash_flow": operating_cash_flow,
-                    "roe": roe,
+                    "report_date": metrics.get("report_date"),
+                    "revenue": metrics.get("revenue"),
+                    "net_profit_parent": metrics.get("net_profit_parent"),
+                    "operating_cash_flow": metrics.get("operating_cash_flow"),
+                    "roe": metrics.get("roe"),
                 }
+                if any(v is not None for v in growth_payload.values()):
+                    result["growth"] = growth_payload
                 if any(v is not None for v in financial_report_payload.values()):
                     result["earnings"]["financial_report"] = financial_report_payload
-                result["source_chain"].append(f"growth:{fin_source}")
+                if result["growth"] or result["earnings"].get("financial_report"):
+                    result["source_chain"].append(f"growth:{fin_source}")
 
-        # Earnings forecast
-        forecast_df, forecast_source, forecast_errors = self._call_df_candidates([
-            ("stock_yjyg_em", {"symbol": stock_code}),
-            ("stock_yjyg_em", {}),
-            ("stock_yjbb_em", {"symbol": stock_code}),
-            ("stock_yjbb_em", {}),
-        ])
+        # Earnings forecast (current AkShare takes a report date, not a symbol)
+        forecast_df, forecast_source, forecast_errors = _section([
+            ("stock_yjyg_em", {"date": report_period}),
+            ("stock_yjbb_em", {"date": report_period}),
+        ], FUNDAMENTAL_BUNDLE_FORECAST_BUDGET_SEC)
         result["errors"].extend(forecast_errors)
         if forecast_df is not None:
             row = _extract_latest_row(forecast_df, stock_code)
             if row is not None:
                 result["earnings"]["forecast_summary"] = _safe_str(
-                    _pick_by_keywords(row, ["预告", "业绩变动", "内容", "摘要", "公告"])
+                    _pick_by_keywords(row, ["业绩变动", "预告", "内容", "摘要", "公告"])
                 )[:200]
                 result["source_chain"].append(f"earnings_forecast:{forecast_source}")
 
         # Earnings quick report
-        quick_df, quick_source, quick_errors = self._call_df_candidates([
-            ("stock_yjkb_em", {"symbol": stock_code}),
-            ("stock_yjkb_em", {}),
-        ])
+        quick_df, quick_source, quick_errors = _section([
+            ("stock_yjkb_em", {"date": report_period}),
+        ], FUNDAMENTAL_BUNDLE_QUICK_BUDGET_SEC)
         result["errors"].extend(quick_errors)
         if quick_df is not None:
             row = _extract_latest_row(quick_df, stock_code)
@@ -472,11 +617,11 @@ class AkshareFundamentalAdapter:
                 result["source_chain"].append(f"earnings_quick:{quick_source}")
 
         # Dividend details (cash dividend, pre-tax)
-        dividend_df, dividend_source, dividend_errors = self._call_df_candidates([
+        dividend_df, dividend_source, dividend_errors = _section([
             ("stock_fhps_detail_em", {"symbol": stock_code}),
             ("stock_history_dividend_detail", {"symbol": stock_code, "indicator": "分红", "date": ""}),
             ("stock_dividend_cninfo", {"symbol": stock_code}),
-        ])
+        ], FUNDAMENTAL_BUNDLE_DIVIDEND_BUDGET_SEC)
         result["errors"].extend(dividend_errors)
         if dividend_df is not None:
             dividend_payload = _build_dividend_payload(dividend_df, stock_code, max_events=5)
@@ -485,10 +630,10 @@ class AkshareFundamentalAdapter:
                 result["source_chain"].append(f"dividend:{dividend_source}")
 
         # Institution / top shareholders
-        inst_df, inst_source, inst_errors = self._call_df_candidates([
+        inst_df, inst_source, inst_errors = _section([
             ("stock_institute_hold", {}),
             ("stock_institute_recommend", {}),
-        ])
+        ], FUNDAMENTAL_BUNDLE_INSTITUTION_BUDGET_SEC)
         result["errors"].extend(inst_errors)
         if inst_df is not None:
             row = _extract_latest_row(inst_df, stock_code)
@@ -497,12 +642,16 @@ class AkshareFundamentalAdapter:
                 result["institution"]["institution_holding_change"] = inst_change
                 result["source_chain"].append(f"institution:{inst_source}")
 
-        top10_df, top10_source, top10_errors = self._call_df_candidates([
-            ("stock_gdfx_top_10_em", {"symbol": stock_code}),
-            ("stock_gdfx_top_10_em", {}),
-            ("stock_zh_a_gdhs_detail_em", {"symbol": stock_code}),
-            ("stock_zh_a_gdhs_detail_em", {}),
-        ])
+        top10_candidates: List[Tuple[str, Dict[str, Any]]] = []
+        market_symbol = _market_symbol(stock_code)
+        if market_symbol:
+            top10_candidates.append(("stock_gdfx_top_10_em", {
+                "symbol": market_symbol, "date": report_period,
+            }))
+        top10_candidates.append(("stock_zh_a_gdhs_detail_em", {"symbol": stock_code}))
+        top10_df, top10_source, top10_errors = _section(
+            top10_candidates, FUNDAMENTAL_BUNDLE_TOP10_BUDGET_SEC,
+        )
         result["errors"].extend(top10_errors)
         if top10_df is not None:
             row = _extract_latest_row(top10_df, stock_code)

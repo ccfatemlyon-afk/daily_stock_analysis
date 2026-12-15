@@ -468,6 +468,51 @@ class TestFundamentalContext(unittest.TestCase):
 
         self.assertEqual(ctx["coverage"].get("valuation"), "partial")
 
+    def test_valuation_timeout_does_not_consume_bundle_budget(self) -> None:
+        """估值耗满自己的超时后，基本面 bundle 仍应拿到独立预算并返回数据。"""
+        manager = DataFetcherManager(fetchers=[])
+        cfg = SimpleNamespace(
+            enable_fundamental_pipeline=True,
+            fundamental_cache_ttl_seconds=0,
+            fundamental_stage_timeout_seconds=0.25,
+            fundamental_fetch_timeout_seconds=0.25,
+            fundamental_retry_max=1,
+        )
+        bundle = {
+            "status": "partial",
+            "growth": {"revenue_yoy": 1.2, "net_profit_yoy": 9.3},
+            "earnings": {"financial_report": {"report_date": "2026-09-30", "revenue": 369087029000.0}},
+            "institution": {},
+            "source_chain": [],
+            "errors": [],
+        }
+        captured = {}
+
+        def _slow_quote(*_args, **_kwargs):
+            time.sleep(0.6)
+            return None
+
+        def _bundle(_code, budget_seconds=None):
+            captured["budget"] = budget_seconds
+            return bundle
+
+        with patch("src.config.get_config", return_value=cfg), \
+                patch.object(manager, "get_realtime_quote", side_effect=_slow_quote), \
+                patch("data_provider.fundamental_adapter.AkshareFundamentalAdapter.get_fundamental_bundle", side_effect=_bundle), \
+                patch.object(manager, "get_capital_flow_context", return_value={"status": "not_supported", "source_chain": [], "errors": [], "data": {}}), \
+                patch.object(manager, "get_dragon_tiger_context", return_value={"status": "not_supported", "source_chain": [], "errors": [], "data": {}}), \
+                patch.object(manager, "get_board_context", return_value={"status": "not_supported", "source_chain": [], "errors": [], "data": {}}):
+            ctx = manager.get_fundamental_context("600519", budget_seconds=0.25)
+
+        self.assertGreater(captured.get("budget", 0.0), 0.0)
+        self.assertEqual(ctx["valuation"]["status"], "not_supported")
+        self.assertIn("fundamental_valuation timeout", ctx["valuation"]["errors"])
+        self.assertEqual(ctx["coverage"]["earnings"], "ok")
+        self.assertEqual(
+            ctx["earnings"]["data"]["financial_report"]["revenue"],
+            369087029000.0,
+        )
+
     def test_fundamental_cache_key_isolated_by_budget_bucket(self) -> None:
         manager = DataFetcherManager(fetchers=[])
         key_default = manager._get_fundamental_cache_key("600519")

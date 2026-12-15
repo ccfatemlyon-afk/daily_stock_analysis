@@ -3179,7 +3179,8 @@ class DataFetcherManager:
             nonlocal remaining_seconds
             remaining_seconds = max(0.0, remaining_seconds - consumed_ms / 1000.0)
 
-        valuation_timeout = min(fetch_timeout, remaining_seconds)
+        # 估值最多 8s：它有独立的 bundle 预算，不让慢行情把整个阶段拖到 fetch_timeout。
+        valuation_timeout = min(fetch_timeout, remaining_seconds, 8.0)
         if valuation_timeout > 0:
             quote_payload, valuation_err, valuation_ms = self._run_with_retry(
                 lambda: self.get_realtime_quote(stock_code),
@@ -3214,16 +3215,22 @@ class DataFetcherManager:
             [valuation_err] if valuation_err else [],
         )
 
-        # growth / earnings / institution (one AkShare call)
-        if remaining_seconds <= 0:
+        # growth / earnings / institution (one AkShare bundle call)
+        # 估值与基本面各有独立预算：估值超时不再把基本面预算扣成 0。
+        bundle_timeout = min(fetch_timeout, stage_timeout) if stage_timeout > 0 else 0.0
+        if bundle_timeout <= 0:
             bundle_status = "failed"
             bundle_payload: Dict[str, Any] = {}
             bundle_errors = ["fundamental stage timeout"]
             bundle_ms = 0
         else:
-            bundle_timeout = min(fetch_timeout, remaining_seconds)
+            # 给外层超时留一点返回余量；内部按段硬切并返回已拿到的 partial。
+            margin = min(1.0, bundle_timeout * 0.1)
+            adapter_budget = max(0.0, bundle_timeout - margin)
             bundle_payload, bundle_err_msg, bundle_ms = self._run_with_retry(
-                lambda: self._fundamental_adapter.get_fundamental_bundle(stock_code),
+                lambda: self._fundamental_adapter.get_fundamental_bundle(
+                    stock_code, budget_seconds=adapter_budget
+                ),
                 bundle_timeout,
                 "fundamental_bundle",
             )

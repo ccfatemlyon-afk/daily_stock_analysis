@@ -5,8 +5,9 @@ Tests for fundamental adapter helpers.
 
 import os
 import sys
+import time
 import unittest
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from unittest.mock import patch
 
 import pandas as pd
@@ -17,7 +18,9 @@ from data_provider.fundamental_adapter import (
     AkshareFundamentalAdapter,
     _build_dividend_payload,
     _extract_latest_row,
+    _latest_report_period,
     _parse_dividend_plan_to_per_share,
+    _parse_financial_metrics,
 )
 
 
@@ -127,6 +130,72 @@ class TestFundamentalAdapter(unittest.TestCase):
         self.assertEqual(len(events), 2)  # duplicate + future day filtered
         self.assertEqual(dividend_payload.get("ttm_event_count"), 1)
         self.assertAlmostEqual(dividend_payload.get("ttm_cash_dividend_per_share"), 0.3, places=6)
+
+    def test_latest_report_period_uses_latest_closed_quarter(self) -> None:
+        self.assertEqual(_latest_report_period(date(2026, 12, 15)), "20260930")
+        self.assertEqual(_latest_report_period(date(2026, 2, 1)), "20251231")
+
+    def test_parse_financial_metrics_reads_indicator_by_period_table(self) -> None:
+        df = pd.DataFrame(
+            {
+                "选项": ["常用指标", "常用指标", "常用指标", "常用指标", "成长能力", "成长能力"],
+                "指标": ["营业总收入", "归母净利润", "经营现金流量净额", "净资产收益率(ROE)",
+                       "营业总收入增长率", "归属母公司净利润增长率"],
+                "20260930": [369087029000.0, 41393371000.0, 40187380000.0, 18.06, 1.19, 9.26],
+                "20251231": [458502400000.0, 43945411000.0, 53345930000.0, 19.7, 2.0, 3.0],
+            }
+        )
+        metrics = _parse_financial_metrics(df, "000333")
+        self.assertIsNotNone(metrics)
+        self.assertEqual(metrics["report_date"], "2026-09-30")
+        self.assertEqual(metrics["revenue"], 369087029000.0)
+        self.assertEqual(metrics["net_profit_parent"], 41393371000.0)
+        self.assertEqual(metrics["operating_cash_flow"], 40187380000.0)
+        self.assertEqual(metrics["roe"], 18.06)
+        self.assertEqual(metrics["revenue_yoy"], 1.19)
+        self.assertEqual(metrics["net_profit_yoy"], 9.26)
+
+    def test_bundle_uses_date_signatures_and_per_section_budgets(self) -> None:
+        adapter = AkshareFundamentalAdapter()
+        calls = []
+
+        def _fake_candidates(candidates, budget_seconds=None):
+            calls.append((candidates, budget_seconds))
+            return None, None, []
+
+        with patch.object(adapter, "_call_df_candidates", side_effect=_fake_candidates):
+            adapter.get_fundamental_bundle("600519", budget_seconds=5.0)
+
+        self.assertEqual(len(calls), 6)
+        for _candidates, budget in calls:
+            self.assertIsNotNone(budget)
+            self.assertGreater(budget, 0.0)
+        period = _latest_report_period()
+        forecast_candidates = calls[1][0]
+        self.assertIn(("stock_yjyg_em", {"date": period}), forecast_candidates)
+        self.assertIn(("stock_yjkb_em", {"date": period}), calls[2][0])
+        for name, kwargs in forecast_candidates:
+            if name in ("stock_yjyg_em", "stock_yjbb_em"):
+                self.assertNotIn("symbol", kwargs)
+
+    def test_bundle_returns_within_budget_when_candidate_hangs(self) -> None:
+        import akshare  # noqa: F401 - 先完成 import，计时只测预算本身
+
+        adapter = AkshareFundamentalAdapter()
+
+        def _hang(**_kwargs):
+            time.sleep(0.5)
+            return pd.DataFrame()
+
+        started = time.monotonic()
+        with patch("akshare.stock_financial_abstract", side_effect=_hang):
+            result = adapter.get_fundamental_bundle("600519", budget_seconds=0.15)
+        elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 0.45)
+        self.assertEqual(result["status"], "not_supported")
+        self.assertTrue(any("timeout" in error or "budget_exhausted" in error
+                            for error in result["errors"]))
 
     def test_build_dividend_payload_returns_empty_when_code_not_matched(self) -> None:
         now = datetime.now().strftime("%Y-%m-%d")
