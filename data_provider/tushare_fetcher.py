@@ -1206,6 +1206,7 @@ class TushareFetcher(BaseFetcher):
                 chip = ChipDistribution(
                     code=stock_code,
                     date=datetime.strptime(start_date, '%Y%m%d').strftime('%Y-%m-%d'),
+                    source="tushare",
                     profit_ratio=metrics['获利比例'],
                     avg_cost=metrics['平均成本'],
                     cost_90_low=metrics['90成本-低'],

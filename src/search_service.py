@@ -295,6 +295,7 @@ class BaseSearchProvider(ABC):
         self._key_cycle = cycle(api_keys) if api_keys else None
         self._key_usage: Dict[str, int] = {key: 0 for key in api_keys}
         self._key_errors: Dict[str, int] = {key: 0 for key in api_keys}
+        self._unavailable_reason: Optional[str] = None
         self._state_lock = threading.RLock()
     
     @property
@@ -303,8 +304,23 @@ class BaseSearchProvider(ABC):
     
     @property
     def is_available(self) -> bool:
-        """检查是否有可用的 API Key"""
-        return bool(self._api_keys)
+        """检查是否有可用的 API Key，且未被标记为不可用"""
+        with self._state_lock:
+            return bool(self._api_keys) and self._unavailable_reason is None
+
+    @property
+    def unavailable_reason(self) -> Optional[str]:
+        with self._state_lock:
+            return self._unavailable_reason
+
+    def mark_unavailable(self, reason: str) -> None:
+        """标记整个 provider 不可用，后续请求直接跳过（避免反复重试失效 Key）。"""
+        with self._state_lock:
+            if self._unavailable_reason is not None:
+                return
+            self._unavailable_reason = str(reason or "unavailable")
+            reason_text = self._unavailable_reason
+        logger.warning(f"[{self._name}] provider 已标记不可用: {reason_text}；后续请求将跳过")
     
     def _get_next_key(self) -> Optional[str]:
         """
@@ -358,6 +374,16 @@ class BaseSearchProvider(ABC):
         **search_kwargs: Any,
     ) -> SearchResponse:
         """Run the shared search flow with an optional preselected API key."""
+        unavailable_reason = self.unavailable_reason
+        if unavailable_reason is not None:
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self._name,
+                success=False,
+                error_message=f"{self._name} 已不可用: {unavailable_reason}"
+            )
+
         api_key = api_key or self._get_next_key()
         if not api_key:
             return SearchResponse(
@@ -376,7 +402,7 @@ class BaseSearchProvider(ABC):
             if response.success:
                 self._record_success(api_key)
                 logger.info(f"[{self._name}] 搜索 '{query}' 成功，返回 {len(response.results)} 条结果，耗时 {response.search_time:.2f}s")
-            else:
+            elif self.unavailable_reason is None:
                 self._record_error(api_key)
 
             return response
@@ -1013,6 +1039,24 @@ class BochaSearchProvider(BaseSearchProvider):
     
     def __init__(self, api_keys: List[str]):
         super().__init__(api_keys, "Bocha")
+
+    _FATAL_ERROR_HINTS = (
+        ("余额不足", ("余额不足", "not have enough money", "insufficient balance", "package quota")),
+        ("鉴权失败", ("api key", "apikey", "invalid key", "unauthorized", "鉴权", "认证失败", "权限不足", "forbidden")),
+    )
+
+    @classmethod
+    def _fatal_error_reason(cls, code: Any = None, message: str = "") -> Optional[str]:
+        text = f"{code or ''} {message or ''}".lower()
+        for label, hints in cls._FATAL_ERROR_HINTS:
+            if any(hint in text for hint in hints):
+                return label
+        code_text = str(code).strip() if code is not None else ""
+        if code_text == "401":
+            return "鉴权失败"
+        if code_text in ("402", "403"):
+            return "余额不足"
+        return None
     
     def _do_search(self, query: str, api_key: str, max_results: int, days: int = 7) -> SearchResponse:
         """执行博查搜索"""
@@ -1083,6 +1127,9 @@ class BochaSearchProvider(BaseSearchProvider):
                 else:
                     error_msg = f"HTTP {response.status_code}: {error_message}"
                 
+                fatal_reason = self._fatal_error_reason(response.status_code, error_message)
+                if fatal_reason:
+                    self.mark_unavailable(f"{fatal_reason} (HTTP {response.status_code})")
                 logger.warning(f"[Bocha] 搜索失败: {error_msg}")
                 
                 return SearchResponse(
@@ -1110,6 +1157,9 @@ class BochaSearchProvider(BaseSearchProvider):
             # 检查响应code
             if data.get('code') != 200:
                 error_msg = data.get('msg') or f"API返回错误码: {data.get('code')}"
+                fatal_reason = self._fatal_error_reason(data.get('code'), error_msg)
+                if fatal_reason:
+                    self.mark_unavailable(f"{fatal_reason} (code {data.get('code')})")
                 return SearchResponse(
                     query=query,
                     results=[],
@@ -4506,47 +4556,61 @@ class SearchService:
             provider_max_results,
         )
         
-        # 轮流使用不同的搜索引擎
+        # 轮流使用不同的搜索引擎；某个引擎中途被标记不可用时，当前维度改用下一个
         provider_index = 0
-        
+
         for dim in search_dimensions:
             if search_count >= max_searches:
                 break
-            
-            # 选择搜索引擎（轮流使用）
+
             available_providers = [p for p in self._providers if p.is_available]
             if not available_providers:
                 break
-            
-            provider = available_providers[provider_index % len(available_providers)]
+
+            start_index = provider_index % len(available_providers)
             provider_index += 1
-            
             request_days = (
                 self.ANALYTICAL_INTEL_LOOKBACK_DAYS
                 if dim['name'] in self.ANALYTICAL_INTEL_DIMENSIONS
                 else search_days
             )
 
-            logger.info(
-                "[情报搜索] %s: 使用 %s，请求窗口: 近%s天",
-                dim['desc'],
-                provider.name,
-                request_days,
-            )
+            provider = None
+            response = None
+            for offset in range(len(available_providers)):
+                candidate = available_providers[(start_index + offset) % len(available_providers)]
+                if not candidate.is_available:
+                    continue
+                provider = candidate
+                logger.info(
+                    "[情报搜索] %s: 使用 %s，请求窗口: 近%s天",
+                    dim['desc'],
+                    provider.name,
+                    request_days,
+                )
+                if isinstance(provider, TavilySearchProvider) and dim.get('tavily_topic'):
+                    response = provider.search(
+                        dim['query'],
+                        max_results=provider_max_results,
+                        days=request_days,
+                        topic=dim['tavily_topic'],
+                    )
+                else:
+                    response = provider.search(
+                        dim['query'],
+                        max_results=provider_max_results,
+                        days=request_days,
+                    )
+                if response.success or provider.is_available:
+                    break
+                logger.warning(
+                    "[情报搜索] %s: %s 已不可用，当前维度改用下一个引擎",
+                    dim['desc'],
+                    provider.name,
+                )
 
-            if isinstance(provider, TavilySearchProvider) and dim.get('tavily_topic'):
-                response = provider.search(
-                    dim['query'],
-                    max_results=provider_max_results,
-                    days=request_days,
-                    topic=dim['tavily_topic'],
-                )
-            else:
-                response = provider.search(
-                    dim['query'],
-                    max_results=provider_max_results,
-                    days=request_days,
-                )
+            if provider is None or response is None:
+                continue
             if dim['strict_freshness']:
                 filtered_response = self._filter_news_response(
                     response,

@@ -389,6 +389,57 @@ class TestFundamentalContext(unittest.TestCase):
         self.assertGreater(budgets.get("dragon_tiger", 0.0), 0.0)
         self.assertGreater(budgets.get("boards", 0.0), 0.0)
 
+    def test_capital_flow_gets_independent_budget_after_stage_exhausted(self) -> None:
+        manager = DataFetcherManager(fetchers=[])
+        cfg = SimpleNamespace(
+            enable_fundamental_pipeline=True,
+            fundamental_cache_ttl_seconds=0,
+            fundamental_stage_timeout_seconds=0.05,
+            fundamental_fetch_timeout_seconds=0.8,
+            fundamental_retry_max=1,
+        )
+        quote = SimpleNamespace(
+            price=None,
+            pe_ratio=12.3,
+            pb_ratio=2.1,
+            total_mv=1.0e11,
+            circ_mv=7.0e10,
+            source=SimpleNamespace(value="tencent"),
+        )
+        budgets = {}
+
+        def _slow_bundle(*_args, **_kwargs):
+            time.sleep(0.08)
+            return {
+                "status": "not_supported",
+                "growth": {},
+                "earnings": {},
+                "institution": {},
+                "source_chain": [],
+                "errors": [],
+            }
+
+        def _capital_flow_side_effect(_stock_code: str, budget_seconds: float = 0.0):
+            budgets["capital_flow"] = budget_seconds
+            return {"status": "not_supported", "source_chain": [], "errors": [], "data": {}}
+
+        with patch("src.config.get_config", return_value=cfg), \
+                patch.object(manager, "get_realtime_quote", return_value=quote), \
+                patch(
+                    "data_provider.fundamental_adapter.AkshareFundamentalAdapter.get_fundamental_bundle",
+                    side_effect=_slow_bundle,
+                ), \
+                patch.object(manager, "get_capital_flow_context", side_effect=_capital_flow_side_effect), \
+                patch.object(manager, "get_dragon_tiger_context", return_value={
+                    "status": "not_supported", "source_chain": [], "errors": [], "data": {}
+                }), \
+                patch.object(manager, "get_board_context", return_value={
+                    "status": "not_supported", "source_chain": [], "errors": [], "data": {}
+                }):
+            manager.get_fundamental_context("600519", budget_seconds=0.05)
+
+        self.assertAlmostEqual(budgets.get("capital_flow", 0.0), 0.05, places=4)
+
     def test_run_with_timeout_limits_hanging_workers(self) -> None:
         manager = DataFetcherManager(fetchers=[])
         manager._fundamental_timeout_slots = BoundedSemaphore(1)

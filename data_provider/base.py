@@ -2148,6 +2148,7 @@ class DataFetcherManager:
             return None
 
         circuit_breaker = get_chip_circuit_breaker()
+        from .chip_cache import load_cached_chip, save_cached_chip
 
         candidate_fetchers = []
         # 直接遍历管理器已经按 priority 排好序的数据源列表
@@ -2192,6 +2193,8 @@ class DataFetcherManager:
                         record_count=1,
                     )
                     circuit_breaker.record_success(source_key)
+                    if not getattr(chip, "_from_cache", False):
+                        save_cached_chip(chip)
                     logger.info(f"[筹码分布] {stock_code} 成功获取 (来源: {fetcher_name})")
                     return chip
                 else:
@@ -2229,6 +2232,13 @@ class DataFetcherManager:
                 circuit_breaker.record_failure(source_key, str(e))
                 continue
 
+        cached = load_cached_chip(stock_code)
+        if cached is not None:
+            logger.warning(
+                f"[筹码分布] {stock_code} 所有数据源均失败，改用最近一次成功缓存 "
+                f"(日期={cached.date})"
+            )
+            return cached
         logger.warning(f"[筹码分布] {stock_code} 所有数据源均失败")
         return None
 
@@ -3217,7 +3227,7 @@ class DataFetcherManager:
 
         # growth / earnings / institution (one AkShare bundle call)
         # 估值与基本面各有独立预算：估值超时不再把基本面预算扣成 0。
-        bundle_timeout = min(fetch_timeout, stage_timeout) if stage_timeout > 0 else 0.0
+        bundle_timeout = min(fetch_timeout, stage_timeout)
         if bundle_timeout <= 0:
             bundle_status = "failed"
             bundle_payload: Dict[str, Any] = {}
@@ -3225,8 +3235,7 @@ class DataFetcherManager:
             bundle_ms = 0
         else:
             # 给外层超时留一点返回余量；内部按段硬切并返回已拿到的 partial。
-            margin = min(1.0, bundle_timeout * 0.1)
-            adapter_budget = max(0.0, bundle_timeout - margin)
+            adapter_budget = bundle_timeout - min(1.0, bundle_timeout * 0.1)
             bundle_payload, bundle_err_msg, bundle_ms = self._run_with_retry(
                 lambda: self._fundamental_adapter.get_fundamental_bundle(
                     stock_code, budget_seconds=adapter_budget
@@ -3358,7 +3367,9 @@ class DataFetcherManager:
             )
             result_ctx["status"] = "partial"
         else:
-            capital_flow_budget = min(fetch_timeout, remaining_seconds)
+            # 资金流给独立预算：前面估值/基本面耗尽 remaining_seconds 时，
+            # 仍用完整预算尝试东财/同花顺兜底，不再拿 0 预算直接失败。
+            capital_flow_budget = min(fetch_timeout, stage_timeout)
             capital_flow_start = time.time()
             result_ctx["capital_flow"] = self.get_capital_flow_context(
                 stock_code,

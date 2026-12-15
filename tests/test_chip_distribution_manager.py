@@ -4,8 +4,18 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from data_provider.base import DataFetcherManager
 from data_provider.realtime_types import ChipDistribution, get_chip_circuit_breaker
+
+
+@pytest.fixture(autouse=True)
+def _isolate_chip_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv(
+        "CHIP_DISTRIBUTION_CACHE_FILE",
+        str(tmp_path / "chip_distribution_latest.json"),
+    )
 
 
 class _ChipFetcher:

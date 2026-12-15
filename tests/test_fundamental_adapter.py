@@ -19,6 +19,7 @@ from data_provider.fundamental_adapter import (
     _build_dividend_payload,
     _extract_latest_row,
     _latest_report_period,
+    _market_symbol,
     _parse_dividend_plan_to_per_share,
     _parse_financial_metrics,
 )
@@ -46,6 +47,51 @@ class TestFundamentalAdapter(unittest.TestCase):
         row = _extract_latest_row(df, "600519")
         self.assertIsNotNone(row)
         self.assertEqual(row["值"], 1)
+
+    def test_capital_flow_uses_market_and_rolls_5d_10d(self) -> None:
+        class _FakeAk:
+            def __init__(self) -> None:
+                self.calls = []
+
+            def stock_individual_fund_flow(self, **kwargs):
+                self.calls.append(kwargs)
+                dates = pd.date_range("2026-11-01", periods=12, freq="D")
+                rows = [
+                    {"日期": d.strftime("%Y-%m-%d"), "主力净流入-净额": float(i + 1)}
+                    for i, d in enumerate(dates)
+                ]
+                # 东财实际按日期返回；这里故意倒序验证排序后取最后一日。
+                return pd.DataFrame(list(reversed(rows)))
+
+        fake_ak = _FakeAk()
+        adapter = AkshareFundamentalAdapter()
+        with patch.dict(sys.modules, {"akshare": fake_ak}):
+            payload = adapter.get_capital_flow("000001.SZ")
+
+        self.assertEqual(fake_ak.calls[0], {"stock": "000001", "market": "sz"})
+        flow = payload["stock_flow"]
+        self.assertEqual(flow["main_net_inflow"], 12.0)
+        self.assertEqual(flow["inflow_5d"], 50.0)
+        self.assertEqual(flow["inflow_10d"], 75.0)
+
+    def test_capital_flow_market_prefix_maps_sh_sz_bj(self) -> None:
+        class _FakeAk:
+            def __init__(self) -> None:
+                self.calls = []
+
+            def stock_individual_fund_flow(self, **kwargs):
+                self.calls.append(kwargs)
+                return pd.DataFrame({"日期": ["2026-11-01"], "主力净流入-净额": [1.0]})
+
+        for code, stock, market in (
+            ("600519.SH", "600519", "sh"),
+            ("000001", "000001", "sz"),
+            ("920748.BJ", "920748", "bj"),
+        ):
+            fake_ak = _FakeAk()
+            with self.subTest(code=code), patch.dict(sys.modules, {"akshare": fake_ak}):
+                AkshareFundamentalAdapter().get_capital_flow(code)
+            self.assertEqual(fake_ak.calls[0], {"stock": stock, "market": market})
 
     def test_dragon_tiger_no_match_with_code_column_is_ok(self) -> None:
         adapter = AkshareFundamentalAdapter()
@@ -154,6 +200,45 @@ class TestFundamentalAdapter(unittest.TestCase):
         self.assertEqual(metrics["roe"], 18.06)
         self.assertEqual(metrics["revenue_yoy"], 1.19)
         self.assertEqual(metrics["net_profit_yoy"], 9.26)
+
+    def test_market_symbol_handles_bj_and_sh_sz(self) -> None:
+        self.assertEqual(_market_symbol("920493"), "bj920493")
+        self.assertEqual(_market_symbol("430047"), "bj430047")
+        self.assertEqual(_market_symbol("600519"), "sh600519")
+        self.assertEqual(_market_symbol("000001"), "sz000001")
+        self.assertIsNone(_market_symbol("AAPL"))
+
+    def test_parse_financial_metrics_falls_back_when_latest_period_blank(self) -> None:
+        df = pd.DataFrame(
+            {
+                "指标": ["营业总收入", "归母净利润", "净资产收益率(ROE)"],
+                "20260930": [None, "--", "N/A"],
+                "20260630": [100.0, 20.0, 10.0],
+            }
+        )
+        metrics = _parse_financial_metrics(df, "600519")
+        self.assertIsNotNone(metrics)
+        self.assertEqual(metrics["report_date"], "2026-06-30")
+        self.assertEqual(metrics["revenue"], 100.0)
+        self.assertEqual(metrics["net_profit_parent"], 20.0)
+        self.assertEqual(metrics["roe"], 10.0)
+
+    def test_parse_financial_metrics_returns_none_without_recognized_metrics(self) -> None:
+        df = pd.DataFrame({"指标": ["其他指标"], "20260930": [1.0]})
+        self.assertIsNone(_parse_financial_metrics(df, "600519"))
+
+    def test_parse_financial_metrics_skips_unusable_latest_period(self) -> None:
+        df = pd.DataFrame(
+            {
+                "指标": ["其他指标", "营业总收入", "归母净利润"],
+                "20260930": [1.0, None, None],
+                "20260630": [1.0, 100.0, 20.0],
+            }
+        )
+        metrics = _parse_financial_metrics(df, "600519")
+        self.assertIsNotNone(metrics)
+        self.assertEqual(metrics["report_date"], "2026-06-30")
+        self.assertEqual(metrics["revenue"], 100.0)
 
     def test_bundle_uses_date_signatures_and_per_section_budgets(self) -> None:
         adapter = AkshareFundamentalAdapter()

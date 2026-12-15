@@ -78,8 +78,18 @@ class TestThsCacheReader(unittest.TestCase):
         flow, reason = load_ths_fund_flow("601398.SH")
         self.assertIsNone(reason)
         self.assertEqual(flow["main_net_inflow"], 618000000.0)
-        self.assertIsNone(flow["inflow_5d"], "同花顺即时表没有 5 日值，不能拿别的窗口顶替")
+        self.assertIsNone(flow["inflow_5d"], "旧缓存缺字段时保持 None，不能拿别的窗口顶替")
         self.assertIsNone(flow["inflow_10d"])
+
+    def test_hit_reads_5d_10d_when_cache_provides_them(self) -> None:
+        cache = json.loads(self.path.read_text(encoding="utf-8"))
+        cache["flow"]["601398"]["inflow_5d"] = 120000000.0
+        cache["flow"]["601398"]["inflow_10d"] = 260000000.0
+        self.path.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+        flow, reason = load_ths_fund_flow("601398")
+        self.assertIsNone(reason)
+        self.assertEqual(flow["inflow_5d"], 120000000.0)
+        self.assertEqual(flow["inflow_10d"], 260000000.0)
 
     def test_stale_cache_is_rejected(self) -> None:
         old = time.time() - 5 * 24 * 3600

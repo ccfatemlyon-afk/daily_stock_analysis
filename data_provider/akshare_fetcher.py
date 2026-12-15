@@ -52,6 +52,7 @@ from .realtime_types import (
     CircuitBreaker,
     safe_float, safe_int  # 使用统一的类型转换函数
 )
+from .chip_cache import load_cached_chip, save_cached_chip
 from .us_index_mapping import is_us_index_code, is_us_stock_code
 
 
@@ -63,6 +64,9 @@ logger = logging.getLogger(__name__)
 
 SINA_REALTIME_ENDPOINT = "hq.sinajs.cn/list"
 TENCENT_REALTIME_ENDPOINT = "qt.gtimg.cn/q"
+#: 东财筹码接口偶发 RemoteDisconnected：短重试 2 次，间隔 0.3 秒，避免长时间卡住。
+CHIP_EM_MAX_ATTEMPTS = 2
+CHIP_EM_RETRY_DELAY_SEC = 0.3
 
 
 def _env_float(name: str, default: float) -> float:
@@ -1850,23 +1854,56 @@ class AkshareFetcher(BaseFetcher):
             logger.debug(f"[API跳过] {stock_code} 是 ETF/指数，无筹码分布数据")
             return None
         
+        df = None
+        last_error: Optional[Exception] = None
+        api_elapsed = 0.0
+        for attempt in range(1, CHIP_EM_MAX_ATTEMPTS + 1):
+            api_start = time.time()
+            try:
+                # 防封禁策略
+                self._set_random_user_agent()
+                self._enforce_rate_limit()
+                logger.info(
+                    f"[API调用] ak.stock_cyq_em(symbol={stock_code}) 获取筹码分布"
+                    f"（第{attempt}/{CHIP_EM_MAX_ATTEMPTS}次）..."
+                )
+                df = ak.stock_cyq_em(symbol=stock_code)
+                api_elapsed = time.time() - api_start
+                if df is not None and not df.empty:
+                    last_error = None
+                    break
+                last_error = RuntimeError("empty data")
+                logger.warning(
+                    f"[API返回] ak.stock_cyq_em 返回空数据, "
+                    f"耗时 {api_elapsed:.2f}s（第{attempt}/{CHIP_EM_MAX_ATTEMPTS}次）"
+                )
+            except Exception as e:
+                last_error = e
+                api_elapsed = time.time() - api_start
+                logger.warning(
+                    f"[API错误] 获取 {stock_code} 筹码分布失败"
+                    f"（第{attempt}/{CHIP_EM_MAX_ATTEMPTS}次）: {e}"
+                )
+            if attempt < CHIP_EM_MAX_ATTEMPTS:
+                time.sleep(CHIP_EM_RETRY_DELAY_SEC * attempt)
+
+        if df is None or df.empty:
+            cached = load_cached_chip(stock_code)
+            if cached is not None:
+                try:
+                    cached._from_cache = True
+                except Exception:
+                    pass
+                logger.warning(
+                    f"[筹码分布] {stock_code} 东财接口失败，改用最近一次成功缓存 "
+                    f"(日期={cached.date})"
+                )
+                return cached
+            if last_error is not None:
+                logger.error(f"[API错误] 获取 {stock_code} 筹码分布失败: {last_error}")
+            return None
+
         try:
-            # 防封禁策略
-            self._set_random_user_agent()
-            self._enforce_rate_limit()
-            
-            logger.info(f"[API调用] ak.stock_cyq_em(symbol={stock_code}) 获取筹码分布...")
-            import time as _time
-            api_start = _time.time()
-            
-            df = ak.stock_cyq_em(symbol=stock_code)
-            
-            api_elapsed = _time.time() - api_start
-            
-            if df.empty:
-                logger.warning(f"[API返回] ak.stock_cyq_em 返回空数据, 耗时 {api_elapsed:.2f}s")
-                return None
-            
             logger.info(f"[API返回] ak.stock_cyq_em 成功: 返回 {len(df)} 天数据, 耗时 {api_elapsed:.2f}s")
             logger.debug(f"[API返回] 筹码数据列名: {list(df.columns)}")
             
@@ -1890,10 +1927,22 @@ class AkshareFetcher(BaseFetcher):
             logger.info(f"[筹码分布] {stock_code} 日期={chip.date}: 获利比例={chip.profit_ratio:.1%}, "
                        f"平均成本={chip.avg_cost}, 90%集中度={chip.concentration_90:.2%}, "
                        f"70%集中度={chip.concentration_70:.2%}")
+            save_cached_chip(chip)
             return chip
             
         except Exception as e:
             logger.error(f"[API错误] 获取 {stock_code} 筹码分布失败: {e}")
+            cached = load_cached_chip(stock_code)
+            if cached is not None:
+                try:
+                    cached._from_cache = True
+                except Exception:
+                    pass
+                logger.warning(
+                    f"[筹码分布] {stock_code} 解析失败，改用最近一次成功缓存 "
+                    f"(日期={cached.date})"
+                )
+                return cached
             return None
     
     def get_enhanced_data(self, stock_code: str, days: int = 60) -> Dict[str, Any]:
